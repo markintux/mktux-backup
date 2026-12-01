@@ -42,9 +42,26 @@ export PATH="$(brew --prefix mysql-client)/bin:$PATH"
 mysqldump --version
 ```
 
-No Linux, instale o cliente MySQL/MariaDB da distribuição. No Windows, instale
-as ferramentas de linha de comando do MySQL e adicione o diretório que contém
-`mysqldump.exe` ao `PATH`.
+No Linux, prefira o cliente oficial do MySQL, da mesma família instalada pelo
+Homebrew no macOS. No Debian e no Ubuntu:
+
+```bash
+sudo apt install mysql-client
+mysqldump --version
+```
+
+Os pacotes `mysql-client` e `mariadb-client` são conflitantes: instalar um
+remove o outro. O cliente do MariaDB também funciona, com dois limites:
+
+- ele não tem `--ssl-mode`, então `tls: preferred` usa a capacidade de TLS
+  anunciada pelo servidor no preflight: `--ssl` quando o servidor oferece TLS e
+  `--skip-ssl` quando não oferece;
+- versões recentes consultam `information_schema.columns.generation_expression`,
+  que não existe antes do MySQL 5.7, e o dump de servidores MySQL 5.6 ou
+  anteriores falha. O preflight avisa sobre essa combinação.
+
+No Windows, instale as ferramentas de linha de comando do MySQL e adicione o
+diretório que contém `mysqldump.exe` ao `PATH`.
 
 ## Instalação
 
@@ -127,7 +144,10 @@ esgotarem, o site falha em vez de aceitar um arquivo truncado.
 ### MySQL
 
 `tls` aceita `required`, `preferred` ou `disabled`. Use `required` quando o
-provedor suportar TLS. O preflight consulta versão, tamanho aproximado e engines.
+provedor suportar TLS. Com o cliente oficial do MySQL, o modo vai direto para
+`--ssl-mode`; com o cliente do MariaDB, que trata `--ssl` como TLS obrigatório,
+`preferred` usa `--skip-ssl` quando o servidor não oferece TLS. O preflight
+consulta versão, tamanho aproximado e engines.
 Tabelas que não sejam InnoDB geram aviso porque `--single-transaction` não
 garante um snapshot consistente para engines não transacionais.
 
