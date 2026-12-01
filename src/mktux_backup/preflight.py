@@ -15,7 +15,12 @@ from platform import python_version
 from mktux_backup.config import LoadedConfig
 from mktux_backup.errors import BackupError
 from mktux_backup.models import FtpFiles, FtpsFiles, SiteConfig
-from mktux_backup.mysql import DatabaseInspection, MySqlInspector, find_mysqldump
+from mktux_backup.mysql import (
+    DatabaseInspection,
+    MySqlInspector,
+    dump_client_warning,
+    find_mysqldump,
+)
 from mktux_backup.state import RunLock
 from mktux_backup.storage import BackupStorage
 from mktux_backup.transfers import FileInventory, create_file_source
@@ -383,6 +388,13 @@ class GlobalPreflight:
                         CheckResult("MySQL", CheckStatus.WARNING, warning)
                         for warning in inspection.warnings
                     )
+                    client_warning = mysqldump_version and dump_client_warning(
+                        mysqldump_version, inspection.server_version
+                    )
+                    if client_warning:
+                        report.checks.append(
+                            CheckResult("mysqldump", CheckStatus.WARNING, client_warning)
+                        )
                 except BackupError as error:
                     report.checks.append(
                         CheckResult("Conexão MySQL", CheckStatus.ERROR, str(error))

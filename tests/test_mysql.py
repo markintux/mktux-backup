@@ -5,10 +5,17 @@ import threading
 from pathlib import Path
 
 import pytest
+from pymysql.constants import CLIENT
 
 from mktux_backup.config import load_config
 from mktux_backup.errors import BackupCancelled
-from mktux_backup.mysql import DatabaseInspection, MySqlDumper, MySqlInspector, verify_zstd
+from mktux_backup.mysql import (
+    DatabaseInspection,
+    MySqlDumper,
+    MySqlInspector,
+    dump_client_warning,
+    verify_zstd,
+)
 
 from .test_config import valid_yaml, write_config
 from .test_preflight import write_all_secrets
@@ -190,3 +197,78 @@ def test_mysql_inspector_reports_plaintext_fallback_and_nontransactional_engine(
     assert "conexão MySQL sem TLS" in result.warnings
     assert any("não transacionais" in warning for warning in result.warnings)
     assert len(calls) == 2
+
+
+MARIADB_HELP = "--ssl  Enable SSL (Defaults to on; use --skip-ssl to disable.)"
+
+
+@pytest.mark.parametrize(
+    ("tls", "server_supports_tls", "expected"),
+    [
+        ("preferred", False, "--skip-ssl"),
+        ("preferred", True, "--ssl"),
+        ("preferred", None, "--ssl"),
+        ("required", False, "--ssl"),
+        ("disabled", True, "--skip-ssl"),
+    ],
+)
+def test_mariadb_client_maps_tls_mode_using_server_capability(
+    tmp_path: Path, monkeypatch, tls: str, server_supports_tls: bool | None, expected: str
+) -> None:
+    dumper, site = prepare_dumper(tmp_path)
+    monkeypatch.setattr("mktux_backup.mysql._mysqldump_help", lambda path: MARIADB_HELP)
+    config = site.database.model_copy(update={"tls": tls})
+    probe = DatabaseInspection(
+        "5.6.51-log", 100, {"InnoDB": 1}, None, server_supports_tls=server_supports_tls
+    )
+
+    command = dumper._command(config, tmp_path / "client.cnf", probe)
+
+    tls_flags = [part for part in command if "ssl" in part]
+    assert tls_flags == [expected]
+
+
+def test_mysql_client_keeps_native_ssl_mode(tmp_path: Path, monkeypatch) -> None:
+    dumper, site = prepare_dumper(tmp_path)
+    monkeypatch.setattr("mktux_backup.mysql._mysqldump_help", lambda path: "--ssl-mode=name")
+    probe = DatabaseInspection("5.6.51", 100, {}, None, server_supports_tls=False)
+
+    command = dumper._command(site.database, tmp_path / "client.cnf", probe)
+
+    assert [part for part in command if "ssl" in part] == ["--ssl-mode=PREFERRED"]
+
+
+@pytest.mark.parametrize(("capabilities", "expected"), [(CLIENT.SSL, True), (0, False)])
+def test_mysql_inspector_records_server_tls_capability(
+    tmp_path: Path, monkeypatch, capabilities: int, expected: bool
+) -> None:
+    dumper, site = prepare_dumper(tmp_path)
+    connection = FakeConnection()
+    connection.server_capabilities = capabilities  # type: ignore[attr-defined]
+    monkeypatch.setattr("mktux_backup.mysql.pymysql.connect", lambda **kwargs: connection)
+
+    result = MySqlInspector(dumper.loaded).inspect(site)
+
+    assert result.server_supports_tls is expected
+
+
+MARIADB_CLIENT = "mysqldump from 11.8.6-MariaDB, client 10.19 for debian-linux-gnu (x86_64)"
+MYSQL_CLIENT = "mysqldump  Ver 8.4.13 for Linux on x86_64"
+
+
+@pytest.mark.parametrize(
+    ("client", "server", "warns"),
+    [
+        (MARIADB_CLIENT, "5.6.51-log", True),
+        (MARIADB_CLIENT, "5.5.62", True),
+        (MARIADB_CLIENT, "5.7.44", False),
+        (MARIADB_CLIENT, "8.0.36", False),
+        (MARIADB_CLIENT, "10.6.18-MariaDB-log", False),
+        (MARIADB_CLIENT, "5.5.5-10.1.48-MariaDB", False),
+        (MYSQL_CLIENT, "5.6.51-log", False),
+    ],
+)
+def test_dump_client_warning_flags_mariadb_client_with_old_mysql(
+    client: str, server: str, warns: bool
+) -> None:
+    assert (dump_client_warning(client, server) is not None) is warns

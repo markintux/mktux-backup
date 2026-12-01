@@ -154,7 +154,8 @@ An existing final directory is never overwritten.
 - Enough local space for the estimated source data plus the configured margin.
 
 The dump client should ideally be compatible with the remote MySQL or MariaDB
-server version.
+server version. The official MySQL client is the safest choice when the servers
+mix MySQL and MariaDB; see [Linux](#linux) for the limits of the MariaDB client.
 
 ## Installation
 
@@ -225,8 +226,28 @@ terminal sessions or scheduled jobs.
 
 ### Linux
 
-Install the MySQL or MariaDB client package provided by the distribution, then
-verify one of these commands:
+Prefer the official MySQL client, the same family that Homebrew installs on
+macOS. On Debian and Ubuntu:
+
+```bash
+sudo apt install mysql-client
+mysqldump --version
+```
+
+The `mysql-client` and `mariadb-client` packages conflict, so installing one
+removes the other.
+
+The MariaDB client (`mariadb-client`, which provides `mariadb-dump` and a
+`mysqldump` alias) also works, with two limits:
+
+- it has no `--ssl-mode`, so `tls: preferred` is mapped from the TLS capability
+  the server advertises during the preflight: `--ssl` when TLS is offered and
+  `--skip-ssl` when it is not;
+- recent versions query `information_schema.columns.generation_expression`,
+  which does not exist before MySQL 5.7, so dumping a MySQL 5.6 or older server
+  fails. The preflight warns about this combination.
+
+Verify the installed client with one of these commands:
 
 ```bash
 mysqldump --version
@@ -499,6 +520,10 @@ TLS modes behave as follows:
 - `preferred`: TLS is attempted first, with a plaintext fallback and warning;
 - `disabled`: the connection is intentionally plaintext.
 
+The official MySQL client receives these modes natively through `--ssl-mode`.
+The MariaDB client has no `--ssl-mode` and treats `--ssl` as mandatory TLS, so
+`preferred` uses `--skip-ssl` when the server handshake does not offer TLS.
+
 The preflight queries the server version, table engines, approximate data and
 index size, and the active TLS cipher. Non-transactional engines generate a
 warning because `--single-transaction` cannot guarantee a consistent snapshot
@@ -730,6 +755,12 @@ mariadb-dump --version
 
 If both fail, install a client or fix `PATH`. Scheduled jobs often receive a
 smaller `PATH` than an interactive terminal.
+
+### `mysqldump` fails with `Unknown column 'generation_expression'`
+
+The local dump client is a recent MariaDB client and the server is MySQL 5.6 or
+older. Install the official MySQL client, as described in [Linux](#linux). The
+preflight reports this combination as a `mysqldump` warning.
 
 ### SFTP reports an unknown host key
 

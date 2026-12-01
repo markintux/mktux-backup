@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -17,6 +18,7 @@ from typing import BinaryIO
 
 import pymysql
 import zstandard
+from pymysql.constants import CLIENT
 
 from mktux_backup.archive import HashingWriter
 from mktux_backup.config import LoadedConfig
@@ -32,6 +34,8 @@ class DatabaseInspection:
     engines: dict[str, int]
     tls_cipher: str | None
     warnings: tuple[str, ...] = ()
+    # Whether the server advertises TLS in its handshake; None when unknown.
+    server_supports_tls: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -73,6 +77,7 @@ class MySqlInspector:
 
         try:
             connection, encrypted = self._connect(config, username, password)
+            server_supports_tls = _server_supports_tls(connection)
             with connection:
                 with connection.cursor() as cursor:
                     cursor.execute("SELECT VERSION()")
@@ -114,6 +119,7 @@ class MySqlInspector:
                 engines=engines,
                 tls_cipher=tls_cipher,
                 warnings=tuple(warnings),
+                server_supports_tls=server_supports_tls,
             )
         except pymysql.MySQLError as error:
             raise DatabaseError(f"falha ao inspecionar MySQL de {site.id}: {error}") from error
@@ -194,7 +200,7 @@ class MySqlDumper:
                 )
                 if os.name != "nt":
                     defaults_file.chmod(0o600)
-                command = self._command(config, defaults_file)
+                command = self._command(config, defaults_file, inspection)
                 process = subprocess.Popen(
                     command,
                     stdout=subprocess.PIPE,
@@ -265,7 +271,12 @@ class MySqlDumper:
             partial.unlink(missing_ok=True)
             raise
 
-    def _command(self, config: DatabaseConfig, defaults_file: Path) -> list[str]:
+    def _command(
+        self,
+        config: DatabaseConfig,
+        defaults_file: Path,
+        inspection: DatabaseInspection | None = None,
+    ) -> list[str]:
         help_text = _mysqldump_help(self.mysqldump_path)
         command = [self.mysqldump_path, f"--defaults-extra-file={defaults_file}"]
         options = [
@@ -284,15 +295,42 @@ class MySqlDumper:
         if "--column-statistics" in help_text:
             options.append("--column-statistics=0")
         command.extend(options)
-        if "--ssl-mode" in help_text:
-            ssl_mode = config.tls.upper()
-            command.append(f"--ssl-mode={ssl_mode}")
-        elif config.tls != "disabled" and "--ssl" in help_text:
-            command.append("--ssl")
-        elif config.tls == "disabled" and "--skip-ssl" in help_text:
-            command.append("--skip-ssl")
+        command.extend(_tls_options(config.tls, help_text, inspection))
         command.extend(["--databases", config.name or ""])
         return command
+
+
+def _server_supports_tls(connection: object) -> bool | None:
+    capabilities = getattr(connection, "server_capabilities", None)
+    if not isinstance(capabilities, int):
+        return None
+    return bool(capabilities & CLIENT.SSL)
+
+
+def _tls_options(mode: str, help_text: str, inspection: DatabaseInspection | None) -> list[str]:
+    if "--ssl-mode" in help_text:
+        # Oracle MySQL client: REQUIRED, PREFERRED and DISABLED are native modes.
+        return [f"--ssl-mode={mode.upper()}"]
+    # MariaDB client: --ssl makes TLS mandatory, so "preferred" has to fall back
+    # explicitly when the server handshake does not offer TLS at all.
+    server_offers_tls = inspection.server_supports_tls if inspection else None
+    if mode == "required" or (mode == "preferred" and server_offers_tls is not False):
+        return ["--ssl"] if "--ssl" in help_text else []
+    return ["--skip-ssl"] if "--skip-ssl" in help_text else []
+
+
+def dump_client_warning(mysqldump_version: str, server_version: str) -> str | None:
+    """Flag dump client and server pairs that are known to fail during the dump."""
+    if "mariadb" not in mysqldump_version.lower() or "mariadb" in server_version.lower():
+        return None
+    match = re.match(r"(\d+)\.(\d+)", server_version)
+    if match is None or (int(match[1]), int(match[2])) >= (5, 7):
+        return None
+    return (
+        "cliente de dump do MariaDB com servidor MySQL anterior ao 5.7: versões recentes "
+        "consultam information_schema.columns.generation_expression e o dump falha; "
+        "instale o cliente oficial do MySQL"
+    )
 
 
 def _option_value(value: str) -> str:
